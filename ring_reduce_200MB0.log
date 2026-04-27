@@ -1,0 +1,91 @@
+[Worker 0] Progress to 0x0a704b16: Sent 0MB, Acked 0MB
+[Worker 0] >>> [Step 0] TX Chunk Pushed to 0x0a704b16
+[Worker 0] === Connection Table at 3 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] Progress to 0x0a704b16: Sent 100MB, Acked 50MB
+[Worker 0] Progress to 0x0a704b16: Sent 100MB, Acked 50MB
+[Worker 0] Progress to 0x0a704b16: Sent 100MB, Acked 50MB
+[Worker 0] === Connection Table at 6 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] Progress to 0x0a704b16: Sent 100MB, Acked 50MB
+[Worker 0] Progress to 0x0a704b16: Sent 100MB, Acked 50MB
+[Worker 0] Progress to 0x0a704b16: Sent 100MB, Acked 50MB
+[Worker 0] === Connection Table at 9 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] Progress to 0x0a704b16: Sent 100MB, Acked 50MB
+[Worker 0] >>> [Step 0] RX COMPLETE from 0x0a6e0016
+[Worker 0] >>> [Step 1] RX COMPLETE from 0x0a6e0016
+[Worker 0] >>> [Step 2] RX COMPLETE from 0x0a6e0016
+[Worker 0] >>> [Step 3] RX COMPLETE from 0x0a6e0016
+[Worker 0] >>> [Step 1] TX Chunk Pushed to 0x0a704b16
+[Worker 0] >>> [Step 2] TX Chunk Pushed to 0x0a704b16
+[Worker 0] >>> TX COMPLETE to 0x0a704b16 | Time: 117 ms
+[Worker 0] >>> [Step 3] TX Chunk Pushed to 0x0a704b16
+[Worker 0] >>> [Step 4] TX Chunk Pushed to 0x0a704b16
+[Worker 0] >>> [Step 0] RX COMPLETE from 0x0a6e0016
+[Worker 0] >>> [Step 1] RX COMPLETE from 0x0a6e0016
+[Worker 0] >>> [Step 2] RX COMPLETE from 0x0a6e0016
+[Worker 0] >>> [Step 3] RX COMPLETE from 0x0a6e0016
+[Worker 0] >>> [Step 4] RX COMPLETE from 0x0a6e0016
+[Worker 0] >>> [Step 5] RX COMPLETE from 0x0a6e0016
+[Worker 0] >>> [Step 5] TX Chunk Pushed to 0x0a704b16
+[Worker 0] Flow to IP: 0x0a704b16 completed. FCT: 202 ms. Final Rate: 100000 Mbps
+[Worker 0] >>> Tensor Result: [4.00, 4.00, 4.00, 4.00, 4.00 ...]
+[Worker 0] === Connection Table at 12 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.110.0.22 | State: HANDSHAKE (Wait)
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] === Connection Table at 15 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.110.0.22 | State: HANDSHAKE (Wait)
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] === Connection Table at 18 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.110.0.22 | State: HANDSHAKE (Wait)
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] === Connection Table at 21 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.110.0.22 | State: HANDSHAKE (Wait)
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] === Connection Table at 24 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.110.0.22 | State: HANDSHAKE (Wait)
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] === Connection Table at 27 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.110.0.22 | State: HANDSHAKE (Wait)
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] === Connection Table at 30 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.110.0.22 | State: HANDSHAKE (Wait)
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] === Connection Table at 33 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.110.0.22 | State: HANDSHAKE (Wait)
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] === Connection Table at 36 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.110.0.22 | State: HANDSHAKE (Wait)
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] === Connection Table at 39 s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.110.0.22 | State: HANDSHAKE (Wait)
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] ================================
+[Worker 0] === Connection Table at 42 s ===
+[Worker 0] No connections yet...
+[Worker 0] ================================
+[Worker 0] === Connection Table at 45 s ===
+[Worker 0] No connections yet...
+[Worker 0] ================================
+[Worker 0] === Connection Table at 48 s ===
+[Worker 0] No connections yet...
+[Worker 0] ================================
+[Worker 0] === Connection Table at 51 s ===
+[Worker 0] No connections yet...
+[Worker 0] ================================
+[Worker 0] === Connection Table at 54 s ===
+[Worker 0] No connections yet...
+[Worker 0] ================================

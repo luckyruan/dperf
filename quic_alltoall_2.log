@@ -1,0 +1,48 @@
+[Master Worker 0] Waiting peers... Ready Conns: 0/3, All_Ready_Flag: 1
+[Worker 0] Rcvd INITIAL from 0x0a6e0016, sending HANDSHAKE...
+[Worker 1] Rcvd INITIAL from 0x0a6e0016, sending HANDSHAKE...
+[Worker 0] Rcvd ACK in HANDSHAKE state -> ESTABLISHED!
+[Worker 1] Rcvd ACK in HANDSHAKE state -> ESTABLISHED!
+[Worker 0] Rcvd INITIAL from 0x0a6e0015, sending HANDSHAKE...
+[Worker 1] Rcvd INITIAL from 0x0a6e0015, sending HANDSHAKE...
+[Worker 1] Rcvd ACK in HANDSHAKE state -> ESTABLISHED!
+[Worker 0] Rcvd ACK in HANDSHAKE state -> ESTABLISHED!
+[Worker 1] Rcvd INITIAL from 0x0a704b15, sending HANDSHAKE...
+[Worker 0] Rcvd HANDSHAKE from 0x0a704b16 -> ESTABLISHED!
+[Worker 1] Rcvd ACK in HANDSHAKE state -> ESTABLISHED!
+
+[Worker 0] === Connection Table at 3s ===
+[Worker 0] Conn 1: Local 10.112.75.21 -> Peer 10.112.75.22 | State: ESTABLISHED
+[Worker 0] Conn 2: Local 10.112.75.21 -> Peer 10.110.0.21 | State: ESTABLISHED
+[Worker 0] Conn 3: Local 10.112.75.21 -> Peer 10.110.0.22 | State: ESTABLISHED
+[Worker 0] ================================
+
+
+[Worker 1] === Connection Table at 3s ===
+[Worker 1] Conn 1: Local 10.112.75.22 -> Peer 10.112.75.21 | State: ESTABLISHED
+[Worker 1] Conn 2: Local 10.112.75.22 -> Peer 10.110.0.21 | State: ESTABLISHED
+[Worker 1] Conn 3: Local 10.112.75.22 -> Peer 10.110.0.22 | State: ESTABLISHED
+[Worker 1] ================================
+
+[Master Worker 0] Waiting peers... Ready Conns: 3/3, All_Ready_Flag: 1
+[Worker 1] Starting REAL transfer to 0x0a704b15
+[Worker 0] Progress -> Sent: 89600 Bytes, Acked: 1400 Bytes
+[Worker 1] Progress -> Sent: 89600 Bytes, Acked: 1400 Bytes
+[Worker 1] Starting REAL transfer to 0x0a6e0015
+[Worker 0] Progress -> Sent: 89600 Bytes, Acked: 1400 Bytes
+[Worker 1] Progress -> Sent: 89600 Bytes, Acked: 1400 Bytes
+[Worker 1] Starting REAL transfer to 0x0a6e0016
+[Worker 0] Progress -> Sent: 89600 Bytes, Acked: 1400 Bytes
+[Worker 1] Progress -> Sent: 89600 Bytes, Acked: 1400 Bytes
+[Worker 0] >>> TX COMPLETE! Time: 12 ms
+[Worker 0] >>> TX COMPLETE! Time: 12 ms
+[Worker 0] >>> TX COMPLETE! Time: 12 ms
+[Worker 1] >>> TX COMPLETE! Time: 13 ms
+[Worker 1] >>> TX COMPLETE! Time: 13 ms
+[Worker 1] >>> TX COMPLETE! Time: 13 ms
+[Worker 0] Flow to IP: 0x164b700a completed. FCT: 13 ms. Final Rate: 100000 Mbps
+[Worker 0] Flow to IP: 0x16006e0a completed. FCT: 13 ms. Final Rate: 100000 Mbps
+[Worker 0] Flow to IP: 0x15006e0a completed. FCT: 13 ms. Final Rate: 100000 Mbps
+[Worker 1] Flow to IP: 0x154b700a completed. FCT: 14 ms. Final Rate: 100000 Mbps
+[Worker 1] Flow to IP: 0x16006e0a completed. FCT: 15 ms. Final Rate: 100000 Mbps
+[Worker 1] Flow to IP: 0x15006e0a completed. FCT: 15 ms. Final Rate: 100000 Mbps
