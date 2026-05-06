@@ -14,7 +14,7 @@ sleep 1
 echo "Starting Server Processes (Aligned with Scenario 1 L_App Baseline)..."
 
 # 1. 三个单 QP 的 L_App (端口 18520-18522，其中 18520 用作测算 Latency)
-ib_write_lat -d mlx5_0 -x 3 -p 18520 -s 4096 -R > server_lat.log 2>&1 &
+ib_write_lat -d mlx5_0 -x 3 -p 18520 -s 4096 -R -n 50000 > server_lat.log 2>&1 &
 ib_write_bw  -d mlx5_0 -x 3 -p 18521 -R > server_bw_1.log 2>&1 &
 ib_write_bw  -d mlx5_0 -x 3 -p 18522 -R > server_bw_2.log 2>&1 &
 
