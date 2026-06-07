@@ -110,7 +110,7 @@ int quic_lite_init(struct work_space *ws) {
     snprintf(ring_name, sizeof(ring_name), "q_rx_ring_%d", ws->id);
     
     /* 队列容量设为 8192 (必须是 2 的次幂)，足够缓冲 100Gbps 下的突发漂移包 */
-    g_quic_rx_rings[ws->id] = rte_ring_create(ring_name, 1048576, rte_socket_id(), RING_F_SC_DEQ);
+    g_quic_rx_rings[ws->id] = rte_ring_create(ring_name, 8192, rte_socket_id(), RING_F_SC_DEQ);
     if (!g_quic_rx_rings[ws->id]) {
         g_quic_rx_rings[ws->id] = rte_ring_lookup(ring_name);
     }
@@ -236,6 +236,8 @@ struct quic_lite_conn *quic_lite_get_conn(struct work_space *ws, uint64_t conn_i
     memset(c, 0, sizeof(*c));
     
     c->cur_rate_bps = (uint64_t)DCQCN_LINE_RATE_MBPS * 1000000ULL; 
+
+    // c->cur_rate_bps = 2000ULL * 1000000ULL;
     c->target_rate_bps = c->cur_rate_bps;
     c->alpha = 1024;
     quic_dcqcn_update_pacing(c);
@@ -421,6 +423,10 @@ int quic_lite_send_data(struct quic_lite_conn *c, const uint8_t *data, uint16_t 
     net_stats_udp_tx();
 
     c->next_pacing_tsc += c->pacing_rate_tsc;
+    /* [修复点 2]：强制 Snap Pacing，防止历史时间积攒导致下一次 Timer 引发海量微突发丢包 */
+    if (c->next_pacing_tsc < now) {
+        c->next_pacing_tsc = now;
+    }
     return 0;
 }
 
@@ -580,7 +586,7 @@ static void quic_lite_handle_ack_sack(struct quic_lite_conn *c, uint64_t ack_lar
             /* 将之前死板的 300 降为 16。只要落后 16个包 且超 1ms 立即重传，绕过 50ms RTO 陷阱 */
             /* [核心修复 3]：拯救“尾部丢包”。将之前的 48 缩减回 16。 */
             /* 只要包在网络中滞留超过 25ms 且落后最新 SACK 达到 16 个包，立即重传，不再死等。*/
-            if (sack_count > 0 && (p->pkt_num + 16) < max_sack_pkt && pkt_age > TO_TSC_US(25000)) {
+            if (sack_count > 0 && (p->pkt_num + 32) <= max_sack_pkt && pkt_age > TO_TSC_US(1000)) {
                 if (!p->need_retrans && p->m) {
                     p->need_retrans = 1; 
                     if (!c->in_recovery) {
@@ -630,26 +636,25 @@ int quic_lite_input(struct work_space *ws, struct rte_mbuf *m) {
     /* ========================================================== */
     /* [新增] 硬件 RSS 漂移修正：基于 CID 将数据包无锁分发到正确核心 */
     /* ========================================================== */
-    if (hdr.conn_id != 0) {
-        /* 提取高 16 位作为目标核心 ID */
-        uint16_t target_core = (hdr.conn_id >> 48) & 0xFFFF;
-        /* [修复点] 只有客户端才需要基于 CID 进行跨核转发。
-       服务端必须直接信任网卡 RSS 的分配，就地处理，切断一切跨核行为！*/
-        if (target_core != ws->id && target_core < g_config.cpu_num) {
-            struct rte_ring *ring = g_quic_rx_rings[target_core];
-            if (ring) {
-                if (rte_ring_enqueue(ring, m) == 0) {
-                    return 0; 
-                } else {
-                    // [新增] 环形队列满了导致丢包，打印警告
-                    printf("WARN: Worker %d Rx Ring FULL! Dropping packet.\n", target_core);
-                }
-            }
-            net_stats_udp_drop();
-            rte_pktmbuf_free(m);
-            return 0;
-        }
-    }
+    // if (hdr.conn_id != 0) {
+    //     /* 提取高 16 位作为目标核心 ID */
+    //     uint16_t target_core = (hdr.conn_id >> 48) & 0xFFFF;
+
+    //     if (!g_config.server && target_core != ws->id && target_core < g_config.cpu_num) {
+    //         struct rte_ring *ring = g_quic_rx_rings[target_core];
+    //         if (ring) {
+    //             if (rte_ring_enqueue(ring, m) == 0) {
+    //                 return 0; 
+    //             } else {
+    //                 // [新增] 环形队列满了导致丢包，打印警告
+    //                 printf("WARN: Worker %d Rx Ring FULL! Dropping packet.\n", target_core);
+    //             }
+    //         }
+    //         net_stats_udp_drop();
+    //         rte_pktmbuf_free(m);
+    //         return 0;
+    //     }
+    // }
     struct quic_lite_conn *c = quic_lite_get_conn(ws, hdr.conn_id, quic_mbuf_ip_src(m), quic_udp_src_port(m), 1);
     if (!c) { rte_pktmbuf_free(m); return 0; }
     // 在其后紧接着加上这 3 行代码，以动态绑定正确的 RSS 端口：
@@ -783,7 +788,7 @@ void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
     if (ring) {
         struct rte_mbuf *pkts[64];
         unsigned int n;
-        int max_drain = 2048; /* 一次最多排空 4*64=256 个包，避免定时器过度阻塞 */
+        int max_drain = 1024; /* 一次最多排空 4*64=256 个包，避免定时器过度阻塞 */
         while (max_drain-- > 0 && (n = rte_ring_dequeue_burst(ring, (void **)pkts, 64, NULL)) > 0) {
             for (unsigned int i = 0; i < n; i++) {
                 /* 将快递过来的包重新送入协议栈。此时 ws->id 已经绝对匹配包的归属，直接走本地处理 */
@@ -862,12 +867,14 @@ void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
                 __sync_fetch_and_add(&g_port_total_bytes[port_id], c->target_bytes);
                 uint32_t completed = __sync_add_and_fetch(&g_port_completed_flows[port_id], 1);
                 /* [新增] 实时进度排错日志：让你清楚地看到跑到第几条了！ */
-                LOGQ(c->ws->id, "[PORT %d] Long flow %lu finished! Progress: %u / 23", port_id, c->conn_id, completed);
+                /* [新增] 实时进度排错日志：让你清楚地看到跑到第几条了！ */
+                LOGQ(c->ws->id, "[PORT %d] Long flow %lu finished! Progress: %u / %d", 
+                     port_id, c->conn_id, completed, QUIC_LITE_TOTAL_LONG_FLOWS);
                 
                 /* [新增安全锁] 强制清零目标字节数，防止底层定时器重复触发导致重复计数 */
                 c->target_bytes = 0;
-                /* 核心判定：仅当该端口的 23 条长流全部跑完时，输出唯一一次总吞吐量 */
-                if (completed == 23 && !g_port_stats_printed[port_id]) {
+                /* 核心判定：仅当所有长流全部跑完时，输出唯一一次总吞吐量 */
+                if (completed == QUIC_LITE_TOTAL_LONG_FLOWS && !g_port_stats_printed[port_id]) {
                     g_port_stats_printed[port_id] = 1; /* 防止重复打印 */
                     
                     /* 【修改点】：在最终完成时才记录整体结束时间，绝对多核安全 */
@@ -935,18 +942,33 @@ void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
                 }
 #endif
             } else if (c->flow_type == FLOW_TYPE_LONG_BENCH) {
-                int burst = 2; /* 打散微突发 */
+                int burst = 16; /* 打散微突发 */
                 uint8_t dummy_buf[1024] = {0}; 
                 while (burst-- > 0) {
                     if (c->target_bytes > 0 && c->bytes_sent >= c->target_bytes) break;
 
                     int inflight = c->unacked_tail - c->unacked_head;
                     /* [关键修正] 不要用 128，也不要用无限大。1024 是 100G 纯软件协议栈比较好的平衡点 */
-                    if (inflight >= 1024) break;
+                    if (inflight >= QUIC_LITE_WINDOW_SIZE) {
+                        //  LOGQ(c->ws->id, "DEBUG: Window Full! CID: %lu, Next: %lu, Base: %lu, Inflight: %d", 
+                        //       c->conn_id, c->send_next, c->send_base, inflight);
+                         break;
+                    }
                     if (now_tsc < c->next_pacing_tsc) break;
 
-                    if (quic_lite_send_data(c, dummy_buf, 1024, 0) == 0) c->bytes_sent += 1024;
-                    else break; 
+                    if (quic_lite_send_data(c, dummy_buf, 1024, 0) == 0) {
+                        c->bytes_sent += 1024;
+                        
+                        /* ========================================================== */
+                        /* [方案三：流量平滑] 强制节流                                  */
+                        /* 每发送 64KB 数据，强制引入 1us 的延迟，彻底打平流量脉冲       */
+                        /* ========================================================== */
+                        // if ((c->bytes_sent % (64 * 1024)) == 0) {
+                        //     rte_delay_us(1); 
+                        // }
+                    } else {
+                        break; 
+                    }
                 }
             }
         }
@@ -1047,6 +1069,8 @@ void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
                     current_rto_cycles = TO_TSC_MS(200); 
                 }
                 if ((now_tsc - p->last_send_tsc) > current_rto_cycles) {
+                    // LOGQ(c->ws->id, "DEBUG: RTO Triggered! Pkt: %lu, Age: %lu, RTO: %lu", 
+                    //     p->pkt_num, (now_tsc - p->last_send_tsc), current_rto_cycles);
                     if (c->state == QUIC_STATE_INIT_SENT) {
                         if ((now_tsc - p->last_send_tsc) < rte_get_tsc_hz() / 2) { curr++; continue; }
                     } 

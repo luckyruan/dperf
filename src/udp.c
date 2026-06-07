@@ -355,16 +355,20 @@ static int udp_client_launch(struct work_space *ws)
                     continue; 
                 }
                 
-                uint64_t total_long_bytes =  8ULL * 1024 * 1024 * 1024;  
-                uint64_t bytes_per_long_flow = total_long_bytes / 23;   
+                uint64_t total_long_bytes =  100ULL * 1024 * 1024 * 1024;  
+                uint64_t bytes_per_long_flow = total_long_bytes / QUIC_LITE_TOTAL_LONG_FLOWS;   
 
-                for (int q = 0; q < 23; q++) {
+                for (int q = 0; q < QUIC_LITE_TOTAL_LONG_FLOWS; q++) {
                     uint64_t cid = global_conn_id++;
                     if (q % cores_per_port != my_idx_in_port) continue;
                     /* [核心修复] 为每一条 QUIC 流独立申请一个 Socket，获取随机源端口 */
                     struct socket *sk_flow = socket_client_open(&ws->socket_table, work_space_tsc(ws));
                     if (!sk_flow) sk_flow = sk; // 兜底保护
-                    struct quic_lite_conn *c_long = quic_lite_get_conn(ws, cid, next_hop, ntohs(sk->fport), 1);
+
+                    // [修复点] 强制将目的端口均匀分布到 80 ~ 87，完美激活服务端硬件 RSS
+                    uint16_t peer_port = 80 + (cid % 8);
+                    
+                    struct quic_lite_conn *c_long = quic_lite_get_conn(ws, cid, next_hop, peer_port, 1);
                     if (c_long) {
                         c_long->local_port = ntohs(sk_flow->lport); 
                         /* 客户端利用独特的源端口执行硬件流定向 */
@@ -388,7 +392,10 @@ static int udp_client_launch(struct work_space *ws)
                     /* [核心修复] 为每一条 QUIC 流独立申请一个 Socket */
                     struct socket *sk_flow = socket_client_open(&ws->socket_table, work_space_tsc(ws));
                     if (!sk_flow) sk_flow = sk;
-                    struct quic_lite_conn *c_short = quic_lite_get_conn(ws, cid, next_hop, ntohs(sk->fport), 1);
+                    // [修复点] 强制均匀分布目的端口
+                    uint16_t peer_port = 80 + (cid % 8); 
+                    
+                    struct quic_lite_conn *c_short = quic_lite_get_conn(ws, cid, next_hop, peer_port, 1);
                     if (c_short) {
                         c_short->local_port = ntohs(sk_flow->lport); 
                         if (setup_quic_flow_steering(ws->port_id, my_idx_in_port, c_short->local_port) != 0) {
@@ -546,7 +553,32 @@ int udp_init(struct work_space *ws)
     if (g_config.protocol != IPPROTO_UDP) {
         return 0;
     }
-    
+    /* ========================================================== */
+    /* [新增] 服务端硬件流定向 (rte_flow) - 完美解决多核哈希不均 */
+    /* ========================================================== */
+    if (g_config.server && ws->cfg->quic) {
+        int cores_per_port = g_config.cpu_num / g_config.port_num;
+        if (cores_per_port == 0) cores_per_port = 1;
+        uint16_t rx_queue_id = ws->id % cores_per_port;
+        
+        // 对应配置文件中的 listen 80 8
+        // 如果您的 dperf 支持读取变量，可替换为 g_config.listen_port 和 g_config.listen_num
+        uint16_t base_port = 80; 
+        uint16_t listen_num = 8;
+        
+        // 轮询绑定：将 8 个目标监听端口交织、均匀地下发到该网卡的各个 Queue
+        for (int p = rx_queue_id; p < listen_num; p += cores_per_port) {
+            uint16_t dst_port = base_port + p;
+            if (setup_quic_flow_steering(ws->port_id, rx_queue_id, dst_port) == 0) {
+                printf("[INFO] Server Port %d: Steered dst_port %d to Rx Queue %d\n", 
+                       ws->port_id, dst_port, rx_queue_id);
+            } else {
+                printf("[ERROR] Server Port %d: Failed to steer dst_port %d to Rx Queue %d\n", 
+                       ws->port_id, dst_port, rx_queue_id);
+            }
+        }
+    }
+
     if (g_config.server) {
         if (ws->vxlan) {
             ws->run_loop = udp_server_run_loop_vxlan;

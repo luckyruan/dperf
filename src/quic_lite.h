@@ -17,7 +17,8 @@
  * 3: 丢包网络场景 (纯长流，需配合Linux TC设置丢包率) 
  * ========================================================= */
 #define QUIC_BENCH_SCENARIO 1
-
+/* [新增] 统一定义长流的并发数量，彻底替换硬编码的 23 */
+#define QUIC_LITE_TOTAL_LONG_FLOWS 23
 /* QUIC-LITE 标志位定义 */
 #define QUIC_LITE_FLAG_DATA       0x01
 #define QUIC_LITE_FLAG_ACK        0x02
@@ -50,8 +51,8 @@
 #define DCQCN_BYTE_COUNTER_LIMIT (10 * 1024 * 1024) 
 #define DCQCN_RAI_MBPS           40       
 #define DCQCN_F_STEPS            5        
-#define DCQCN_MIN_RATE_MBPS      100      
-#define DCQCN_LINE_RATE_MBPS     100000   
+#define DCQCN_MIN_RATE_MBPS      100
+#define DCQCN_LINE_RATE_MBPS     200000   
 #define DCQCN_G_SHIFT            8        
 
 /* IRN Dual Timeout Parameters  */
@@ -62,9 +63,9 @@
 
 /* 性能调优参数 */
 #define QUIC_LITE_SACK_MAX 8
-#define QUIC_LITE_MAX_UNACKED (512) 
-#define QUIC_LITE_WINDOW_SIZE (512)
-#define QUIC_LITE_RECV_WINDOW_SIZE (512)
+#define QUIC_LITE_MAX_UNACKED (32) 
+#define QUIC_LITE_WINDOW_SIZE (32)
+#define QUIC_LITE_RECV_WINDOW_SIZE (32)
 
 #define QUIC_LITE_DEFAULT_RTO_MS 10000
 #define QUIC_LITE_MAX_RETRANS 10
