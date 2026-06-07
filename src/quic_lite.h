@@ -10,6 +10,13 @@
 /* [实验开关] 1 开启Q-RDMA特性，0 退化为传统 Baseline */
 /* ========================================================= */
 #define ENABLE_QRDMA_FEATURES 1
+/* ========================================================= */
+/* [实验场景切换] 
+ * 1: 混合应用场景 (23长流 + 13短流)
+ * 2: 海量短流场景 (100并发短流，测握手)
+ * 3: 丢包网络场景 (纯长流，需配合Linux TC设置丢包率) 
+ * ========================================================= */
+#define QUIC_BENCH_SCENARIO 1
 
 /* QUIC-LITE 标志位定义 */
 #define QUIC_LITE_FLAG_DATA       0x01
@@ -222,7 +229,7 @@ int quic_lite_send_handshake(struct quic_lite_conn *c, uint32_t parameters, uint
 int quic_lite_send_close(struct quic_lite_conn *c, uint32_t error_code, const char *reason);
 uint32_t quic_lite_get_next_hop(uint32_t my_ip);
 void quic_log_init(struct work_space *ws);
-
+int setup_quic_flow_steering(uint16_t port_id, uint16_t rx_queue_id, uint16_t dst_port);
 #ifdef __cplusplus
 }
 #endif

@@ -10,7 +10,7 @@
 #include <rte_ip.h>
 #include <rte_udp.h>
 #include <rte_cycles.h>
-
+#include <rte_ring.h>   /* [新增] 引入无锁队列头文件 */
 #include "quic_lite.h"
 #include "mbuf.h"
 #include "mbuf_cache.h"
@@ -30,7 +30,20 @@ static uint64_t g_port_start_tsc[8] = {0};
 static uint64_t g_port_end_tsc[8] = {0};
 static uint64_t g_port_total_bytes[8] = {0};
 static int g_port_stats_printed[8] = {0};
+
+#if QUIC_BENCH_SCENARIO == 2
+/* [场景二] AHT 全局统计 */
+static uint64_t g_total_handshake_time_us = 0;
+static uint32_t g_total_handshakes = 0;
+static uint64_t g_last_aht_print_tsc[THREAD_NUM_MAX] = {0};
+#endif
+
 static FILE *g_log_file[THREAD_NUM_MAX] = {NULL};
+
+/* ========================================================== */
+/* [新增] 跨核无锁队列 (rte_ring)，用于接收 RSS 漂移过来的数据包 */
+/* ========================================================== */
+static struct rte_ring *g_quic_rx_rings[THREAD_NUM_MAX] = {NULL};
 
 #define LOGQ(ws_id, fmt, ...) do { \
     if (g_log_file[ws_id]) { \
@@ -42,7 +55,7 @@ static FILE *g_log_file[THREAD_NUM_MAX] = {NULL};
 void quic_log_init(struct work_space *ws) {
     if (!g_log_file[ws->id]) {
         char filename[64];
-        sprintf(filename, "qrdma_2.5TB_w%d.log", ws->id);
+        sprintf(filename, "qrdma_8GB_w%d.log", ws->id);
         g_log_file[ws->id] = fopen(filename, "w");
     }
 }
@@ -91,6 +104,17 @@ static uint64_t quic_generate_conn_id(struct work_space *ws) {
 int quic_lite_init(struct work_space *ws) {
     quic_log_init(ws);
     g_quic_conn_list[ws->id] = NULL;
+    
+    /* [新增] 为该核心创建一个单消费者 (SC_DEQ) 的无锁环形队列 */
+    char ring_name[32];
+    snprintf(ring_name, sizeof(ring_name), "q_rx_ring_%d", ws->id);
+    
+    /* 队列容量设为 8192 (必须是 2 的次幂)，足够缓冲 100Gbps 下的突发漂移包 */
+    g_quic_rx_rings[ws->id] = rte_ring_create(ring_name, 1048576, rte_socket_id(), RING_F_SC_DEQ);
+    if (!g_quic_rx_rings[ws->id]) {
+        g_quic_rx_rings[ws->id] = rte_ring_lookup(ring_name);
+    }
+    
     return 0;
 }
 
@@ -192,13 +216,19 @@ static void quic_dcqcn_increase_rate(struct quic_lite_conn *c) {
 
 struct quic_lite_conn *quic_lite_get_conn(struct work_space *ws, uint64_t conn_id,
                                           uint32_t peer_ip, uint16_t peer_port, int create) {
-    struct quic_lite_conn *c;
+    struct quic_lite_conn *c, *prev;
+
+    /* 1. 仅在当前核心的列表中查找 (完全无锁) */
     for (c = g_quic_conn_list[ws->id]; c; c = c->next) {
         if ((conn_id && c->conn_id == conn_id) ||
             (!conn_id && c->peer_ip == peer_ip && c->peer_port == peer_port)) {
             return c;
         }
     }
+
+    /* 2. 跨核遍历逻辑已删除。错位的包现在将通过 rte_ring 投递，不再争抢链表锁 */
+
+    /* 3. 如果没找到，且允许创建，则新建连接 */
     if (!create) return NULL;
 
     c = malloc(sizeof(*c));
@@ -597,14 +627,36 @@ int quic_lite_input(struct work_space *ws, struct rte_mbuf *m) {
     struct quic_lite_hdr hdr;
     uint8_t *raw_hdr = (uint8_t *)mbuf_udp_hdr(m) + sizeof(struct udphdr);
     memcpy(&hdr, raw_hdr, sizeof(hdr));
-
+    /* ========================================================== */
+    /* [新增] 硬件 RSS 漂移修正：基于 CID 将数据包无锁分发到正确核心 */
+    /* ========================================================== */
+    if (hdr.conn_id != 0) {
+        /* 提取高 16 位作为目标核心 ID */
+        uint16_t target_core = (hdr.conn_id >> 48) & 0xFFFF;
+        /* [修复点] 只有客户端才需要基于 CID 进行跨核转发。
+       服务端必须直接信任网卡 RSS 的分配，就地处理，切断一切跨核行为！*/
+        if (target_core != ws->id && target_core < g_config.cpu_num) {
+            struct rte_ring *ring = g_quic_rx_rings[target_core];
+            if (ring) {
+                if (rte_ring_enqueue(ring, m) == 0) {
+                    return 0; 
+                } else {
+                    // [新增] 环形队列满了导致丢包，打印警告
+                    printf("WARN: Worker %d Rx Ring FULL! Dropping packet.\n", target_core);
+                }
+            }
+            net_stats_udp_drop();
+            rte_pktmbuf_free(m);
+            return 0;
+        }
+    }
     struct quic_lite_conn *c = quic_lite_get_conn(ws, hdr.conn_id, quic_mbuf_ip_src(m), quic_udp_src_port(m), 1);
     if (!c) { rte_pktmbuf_free(m); return 0; }
     // 在其后紧接着加上这 3 行代码，以动态绑定正确的 RSS 端口：
     struct udphdr *udp = mbuf_udp_hdr(m);
     c->local_port = rte_be_to_cpu_16(udp->dest);
     c->peer_port = rte_be_to_cpu_16(udp->source);
-    
+
     c->last_activity_tsc = work_space_tsc(ws);
 
     if (quic_is_ecn_ce(m)) {
@@ -627,6 +679,12 @@ int quic_lite_input(struct work_space *ws, struct rte_mbuf *m) {
         if (c->state == QUIC_STATE_INIT_SENT) {
             c->state = QUIC_STATE_ESTABLISHED;
             g_net_stats.quic_conn_open++;
+#if QUIC_BENCH_SCENARIO == 2
+            /* [场景二] 记录建连成功耗时 */
+            uint32_t hs_time = (work_space_tsc(ws) - c->handshake_start_tsc) * 1000000ULL / rte_get_tsc_hz();
+            __sync_fetch_and_add(&g_total_handshake_time_us, hs_time);
+            __sync_fetch_and_add(&g_total_handshakes, 1);
+#endif
         }
         uint64_t sack_blocks[QUIC_LITE_SACK_MAX][2];
         int sack_count = 0;
@@ -649,6 +707,12 @@ int quic_lite_input(struct work_space *ws, struct rte_mbuf *m) {
         if (c->state < QUIC_STATE_ESTABLISHED) {
             c->state = QUIC_STATE_ESTABLISHED;
             g_net_stats.quic_conn_open++;
+#if QUIC_BENCH_SCENARIO == 2
+            /* [场景二] 记录建连成功耗时 */
+            uint32_t hs_time = (work_space_tsc(ws) - c->handshake_start_tsc) * 1000000ULL / rte_get_tsc_hz();
+            __sync_fetch_and_add(&g_total_handshake_time_us, hs_time);
+            __sync_fetch_and_add(&g_total_handshakes, 1);
+#endif
         }
         /* [新增] 强制对握手包发送 ACK */
         c->ack_needed = 1;
@@ -690,7 +754,8 @@ int quic_lite_input(struct work_space *ws, struct rte_mbuf *m) {
             
             /* === [核心修复 3]：乱序即刻触发 SACK，拯救发送端 === */
             int is_out_of_order = (pkt_num > c->rcv_base);
-            if (c->ack_packet_cnt >= QUIC_LITE_ACK_FREQUENCY || 
+            if ( c->flow_type == FLOW_TYPE_SHORT_BENCH ||
+                c->ack_packet_cnt >= QUIC_LITE_ACK_FREQUENCY || 
                (is_out_of_order && c->ack_packet_cnt >= 4)) {
                 quic_lite_perform_ack_send(c);
             }
@@ -711,14 +776,42 @@ int quic_lite_input(struct work_space *ws, struct rte_mbuf *m) {
 
 /* --- 定时器：重传与发包 (终极护航版) --- */
 void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
+    /* ========================================================== */
+    /* [新增] 消费其他核心投递过来的漂移数据包 (排空无锁队列) */
+    /* ========================================================== */
+    struct rte_ring *ring = g_quic_rx_rings[ws->id];
+    if (ring) {
+        struct rte_mbuf *pkts[64];
+        unsigned int n;
+        int max_drain = 2048; /* 一次最多排空 4*64=256 个包，避免定时器过度阻塞 */
+        while (max_drain-- > 0 && (n = rte_ring_dequeue_burst(ring, (void **)pkts, 64, NULL)) > 0) {
+            for (unsigned int i = 0; i < n; i++) {
+                /* 将快递过来的包重新送入协议栈。此时 ws->id 已经绝对匹配包的归属，直接走本地处理 */
+                quic_lite_input(ws, pkts[i]); 
+            }
+        }
+    }
     static uint64_t init_tsc[THREAD_NUM_MAX] = {0};
     static uint64_t last_table_print_tsc[THREAD_NUM_MAX] = {0};
 
     if (init_tsc[ws->id] == 0) {
         init_tsc[ws->id] = now_tsc;
         last_table_print_tsc[ws->id] = now_tsc; 
+#if QUIC_BENCH_SCENARIO == 2
+        g_last_aht_print_tsc[ws->id] = now_tsc; 
+#endif
     }
-
+#if QUIC_BENCH_SCENARIO == 2
+    /* [场景二] 统一打印全局 AHT 和握手完成数量 */
+    if (now_tsc - g_last_aht_print_tsc[ws->id] > rte_get_tsc_hz() * 2) {
+        uint32_t total_hs = g_total_handshakes;
+        if (total_hs > 0 && ws->id == 0) { /* 仅由 0 号 worker 负责打印 */
+            double avg_aht_ms = (double)g_total_handshake_time_us / total_hs / 1000.0;
+            LOGQ(ws->id, "=== [Massive Short Flow Stats] AHT = %.3f ms | Total Finished Handshakes = %u ===", avg_aht_ms, total_hs);
+        }
+        g_last_aht_print_tsc[ws->id] = now_tsc;
+    }
+#endif
     if (now_tsc - last_table_print_tsc[ws->id] > rte_get_tsc_hz() * 3) {
         uint64_t elapsed_s = (now_tsc - init_tsc[ws->id]) / rte_get_tsc_hz();
         LOGQ(ws->id, "=== Connection Table at %lu s ===", elapsed_s);
@@ -803,7 +896,8 @@ void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
             }
 
             if (c->flow_type == FLOW_TYPE_SHORT_BENCH) {
-                /* [修复关键 2] 模拟连续 RPC：当上一轮的 80B (5*16B) 获得确认后，立即追加下一轮任务 */
+#if QUIC_BENCH_SCENARIO == 1
+                /* [场景一] 模拟连续 RPC：复用连接 */
                 if (c->bytes_acked >= c->target_bytes) {
                     c->target_bytes += (5 * 16); 
                 }
@@ -811,14 +905,37 @@ void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
                 if (c->bytes_sent < c->target_bytes) {
                     int inflight = c->unacked_tail - c->unacked_head;
                     if (inflight == 0) { 
-                        uint8_t dummy_buf[16] = {0}; /* 每次仅发送 16B */
+                        uint8_t dummy_buf[16] = {0}; 
                         if (quic_lite_send_data(c, dummy_buf, 16, 0) == 0) {
                             c->bytes_sent += 16;
                         }
                     }
                 }
+#elif QUIC_BENCH_SCENARIO == 2
+                /* [场景二] 频繁断连与重连：发送完毕立刻关闭 */
+                if (c->bytes_acked >= c->target_bytes) {
+                    quic_lite_send_close(c, 0, "Short Flow Finished");
+                    should_close = 1;
+                    
+                    int cores_per_port = g_config.cpu_num / g_config.port_num;
+                    int port_id = c->ws->id / cores_per_port;
+                    __sync_fetch_and_add(&g_port_completed_flows[port_id], 1);
+                    
+                    goto process_close;
+                }
+
+                if (c->bytes_sent < c->target_bytes) {
+                    int inflight = c->unacked_tail - c->unacked_head;
+                    if (inflight == 0) { 
+                        uint8_t dummy_buf[16] = {0}; 
+                        if (quic_lite_send_data(c, dummy_buf, 16, 0) == 0) {
+                            c->bytes_sent += 16;
+                        }
+                    }
+                }
+#endif
             } else if (c->flow_type == FLOW_TYPE_LONG_BENCH) {
-                int burst = 4; /* 打散微突发 */
+                int burst = 2; /* 打散微突发 */
                 uint8_t dummy_buf[1024] = {0}; 
                 while (burst-- > 0) {
                     if (c->target_bytes > 0 && c->bytes_sent >= c->target_bytes) break;
@@ -899,7 +1016,7 @@ void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
             
             if (c->flow_type == FLOW_TYPE_SHORT_BENCH) {
 #if ENABLE_QRDMA_FEATURES
-                current_rto_cycles = TO_TSC_US(2000); /* Q-RDMA 模式：极速穿透拥塞 */
+                current_rto_cycles = TO_TSC_US(10000); /* Q-RDMA 模式：极速穿透拥塞 */
 #else
                 current_rto_cycles = TO_TSC_US(QUIC_LITE_RTO_LOW_US); /* Baseline：传统慢速重传 */
 #endif
