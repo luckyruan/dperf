@@ -6,7 +6,7 @@
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *    http://www.apache.org/licenses/LICENSE-2.0
+ * http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,7 +15,7 @@
  * limitations under the License.
  *
  * Author: Jianzhang Peng (pengjianzhang@baidu.com)
- *         Jianzhang Peng (pengjianzhang@gmail.com)
+ * Jianzhang Peng (pengjianzhang@gmail.com)
  */
 
 #include "udp.h"
@@ -114,7 +114,6 @@ static inline void udp_change_dip(struct work_space *ws, struct iphdr *iph, stru
     }
 }
 
-//static inline struct rte_mbuf *udp_new_packet(struct work_space *ws, struct socket *sk)
 struct rte_mbuf *udp_alloc_packet(struct work_space *ws, struct socket *sk)
 {
     struct rte_mbuf *m = NULL;
@@ -159,7 +158,6 @@ struct rte_mbuf *udp_alloc_packet(struct work_space *ws, struct socket *sk)
     uh->dest = sk->fport;
     uh->check = sk->csum_udp;
     
-    /* only in client mode */
     if (ws->change_dip) {
         udp_change_dip(ws, iph, uh);
     }
@@ -170,7 +168,6 @@ static inline struct rte_mbuf* udp_send(struct work_space *ws, struct socket *sk
 {
     struct rte_mbuf *m = NULL;
 
-    /* If QUIC disabled: original behavior */
     if (!ws->cfg->quic) {
         m = udp_alloc_packet(ws, sk);
         if (m) {
@@ -179,10 +176,8 @@ static inline struct rte_mbuf* udp_send(struct work_space *ws, struct socket *sk
         return m;
     }
 
-    /* QUIC mode: send through quic_lite only when connection established */
     struct quic_lite_conn *c = quic_lite_get_conn(ws, 0, sk->faddr, ntohs(sk->fport), 0);
     if (!c) {
-        /* no conn yet (we expect udp_client_launch already sent initial) */
         return NULL;
     }
 
@@ -190,23 +185,19 @@ static inline struct rte_mbuf* udp_send(struct work_space *ws, struct socket *sk
         if (c->target_bytes > 0) {
             return NULL; 
         }
-        /* send application payload on stream 0 */
         const uint8_t *payload = (const uint8_t *)g_udp_data[ws->id];
         uint16_t len = (uint16_t)strlen(g_udp_data[ws->id]);
         quic_lite_send_data(c, payload, len, 0);
     }
 
-    /* quic layer does its own mbuf allocation/sending */
     return NULL;
 }
 
 static inline void udp_retransmit_handler(__rte_unused struct work_space *ws, struct socket *sk)
 {
-    /* rss auto: this socket is closed by another worker */
     if (sk->laddr != 0) {
         net_stats_udp_rt();
     }
-
     socket_close(sk);
 }
 
@@ -222,13 +213,11 @@ static void udp_socket_keepalive_timer_handler(struct work_space *ws, struct soc
     int pipeline = g_config.pipeline;
 
     if (work_space_in_duration(ws)) {
-        /* rss auto: this socket is closed by another worker */
         if (unlikely(sk->laddr == 0)) {
             socket_close(sk);
             return;
         }
 
-        /* if not flood mode, let's check packet loss */
         if ((!ws->flood) && (sk->state == SK_SYN_SENT)) {
             net_stats_udp_rt();
         }
@@ -245,10 +234,8 @@ static void udp_socket_keepalive_timer_handler(struct work_space *ws, struct soc
 
 static void udp_client_process(struct work_space *ws, struct rte_mbuf *m)
 {
-    /* try quic-lite handler first */
     if (ws->cfg->quic) {
         if (quic_lite_input(ws, m) == 0) {
-            
             return;
         }
     }
@@ -287,13 +274,10 @@ out:
 
 static void udp_server_process(struct work_space *ws, struct rte_mbuf *m)
 {
-    /* try quic-lite handler first */
     if (ws->cfg->quic) {
         if (quic_lite_input(ws, m) == 0) {
-            
-            return; /* consumed by quic layer */
+            return; 
         } 
-        /* otherwise fallthrough to original udp processing */
     }
 
     struct iphdr *iph = mbuf_ip_hdr(m);
@@ -319,6 +303,190 @@ out:
 
 static int udp_client_launch(struct work_space *ws)
 {
+    if (ws->cfg->quic) {
+        uint32_t my_ip = ws->port->local_ip.ip;
+        uint32_t next_hop = quic_lite_get_next_hop(my_ip); 
+        
+        if (next_hop != 0) {
+            int cores_per_port = g_config.cpu_num / g_config.port_num; 
+            if (cores_per_port == 0) cores_per_port = 1;
+            int my_idx_in_port = ws->id % cores_per_port;
+            
+            static uint64_t s_global_conn_id[THREAD_NUM_MAX] = {0};
+            if (s_global_conn_id[ws->id] == 0) {
+                s_global_conn_id[ws->id] = ((uint64_t)ws->id << 48) | 1;
+            }
+            
+            uint64_t my_first_conn_id = s_global_conn_id[ws->id] + my_idx_in_port;
+            uint8_t dummy_data[1024] = {0}; 
+            
+            (void)my_first_conn_id; 
+            (void)dummy_data;       
+
+#if QUIC_BENCH_SCENARIO == 1
+            /* ========================================================= */
+            /* 场景一：混合应用场景 (23 长流 + 13 短流)                  */
+            /* ========================================================= */
+            /* [核心修复] 使用标志位阻断 dperf 定时器的循环重入 */
+            static int s_scen1_launched[THREAD_NUM_MAX] = {0};
+            if (s_scen1_launched[ws->id]) {
+                return 0; 
+            }
+            s_scen1_launched[ws->id] = 1;
+            
+            uint64_t total_long_bytes = 100ULL * 1024 * 1024 * 1024;
+            uint64_t bytes_per_long_flow = total_long_bytes / QUIC_LITE_TOTAL_LONG_FLOWS;   
+
+            for (int q = 0; q < QUIC_LITE_TOTAL_LONG_FLOWS; q++) {
+                uint64_t cid = s_global_conn_id[ws->id]++;
+                if (q % cores_per_port != my_idx_in_port) continue;
+                
+                struct socket *sk_flow = socket_client_open(&ws->socket_table, work_space_tsc(ws));
+                if (!sk_flow) continue; 
+
+                uint16_t peer_port = 80 + (cid % cores_per_port);
+                struct quic_lite_conn *c_long = quic_lite_get_conn(ws, cid, next_hop, peer_port, 1);
+                
+                if (c_long) {
+                    c_long->local_port = ntohs(sk_flow->lport); 
+                    if (setup_quic_flow_steering(ws->port_id, my_idx_in_port, c_long->local_port) != 0) {}
+                    c_long->flow_type = FLOW_TYPE_LONG_BENCH;
+                    c_long->target_bytes = bytes_per_long_flow; 
+                    c_long->app_msg_size = 4096;
+#if ENABLE_QRDMA_FEATURES
+                    quic_lite_send_initial(c_long, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, dummy_data, 1024);
+#else
+                    quic_lite_send_initial(c_long, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, NULL, 0);
+#endif
+                }
+            }
+            
+            for (int q = 0; q < 13; q++) {
+                uint64_t cid = s_global_conn_id[ws->id]++;
+                if (q % cores_per_port != my_idx_in_port) continue;
+                
+                struct socket *sk_flow = socket_client_open(&ws->socket_table, work_space_tsc(ws));
+                if (!sk_flow) continue;
+
+                uint16_t peer_port = 80 + (cid % cores_per_port); 
+                struct quic_lite_conn *c_short = quic_lite_get_conn(ws, cid, next_hop, peer_port, 1);
+                
+                if (c_short) {
+                    c_short->local_port = ntohs(sk_flow->lport); 
+                    if (setup_quic_flow_steering(ws->port_id, my_idx_in_port, c_short->local_port) != 0) {}
+                    c_short->flow_type = FLOW_TYPE_SHORT_BENCH;
+                    c_short->app_msg_size = 16; 
+                    c_short->target_bytes = 5 * 16;
+#if ENABLE_QRDMA_FEATURES
+                    quic_lite_send_initial(c_short, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, dummy_data, 1024);
+#else
+                    quic_lite_send_initial(c_short, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, NULL, 0);
+#endif
+                }
+            }
+
+#elif QUIC_BENCH_SCENARIO == 2
+            /* ========================================================= */
+            /* 场景二：海量短流场景 (0-RTT 测试)                         */
+            /* ========================================================= */
+            int port_id = ws->id / cores_per_port;
+            
+            while (g_port_active_flows[port_id] < QUIC_SCENE2_CONCURRENCY) {
+                uint32_t target_total_flows = QUIC_SCENE2_TOTAL_ROUNDS * QUIC_SCENE2_CONCURRENCY;
+                uint32_t current_initiated = __sync_fetch_and_add(&g_port_initiated_flows[port_id], 1);
+            
+                if (current_initiated >= target_total_flows) {
+                    __sync_fetch_and_sub(&g_port_initiated_flows[port_id], 1);
+                    break;
+                }
+                
+                uint32_t current_round = current_initiated / QUIC_SCENE2_CONCURRENCY;
+                struct socket *sk_flow = socket_client_open(&ws->socket_table, work_space_tsc(ws));
+                if (!sk_flow) {
+                    __sync_fetch_and_sub(&g_port_initiated_flows[port_id], 1);
+                    break; 
+                }
+
+                uint64_t cid = s_global_conn_id[ws->id]++;
+                uint16_t peer_port = 80 + my_idx_in_port;
+                
+                struct quic_lite_conn *c_short = quic_lite_get_conn(ws, cid, next_hop, peer_port, 1);
+                if (c_short) {
+                    c_short->local_port = ntohs(sk_flow->lport); 
+                    c_short->dperf_sk = (void *)sk_flow; 
+                    if (setup_quic_flow_steering(ws->port_id, my_idx_in_port, c_short->local_port) != 0) { }
+                    
+                    c_short->flow_type = FLOW_TYPE_SHORT_BENCH;
+                    c_short->app_msg_size = QUIC_SCENE2_MSG_SIZE; 
+                    c_short->target_bytes = 5 * QUIC_SCENE2_MSG_SIZE;
+                    c_short->handshake_start_tsc = work_space_tsc(ws);
+                    c_short->is_fast_handshake = (current_round > 0) ? 1 : 0;
+                    
+                    __sync_fetch_and_add(&g_port_active_flows[port_id], 1);
+                    
+#if ENABLE_QRDMA_FEATURES
+                    if (c_short->is_fast_handshake) {
+                        quic_lite_send_initial(c_short, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, dummy_data, QUIC_SCENE2_MSG_SIZE);
+                        __sync_fetch_and_add(&g_port_fast_hs_count[port_id], 1);
+                    } else {
+                        quic_lite_send_initial(c_short, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, NULL, 0);
+                        __sync_fetch_and_add(&g_port_normal_hs_count[port_id], 1);
+                    }
+#else
+                    quic_lite_send_initial(c_short, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, NULL, 0);
+#endif
+                } else {
+                    __sync_fetch_and_sub(&g_port_initiated_flows[port_id], 1);
+                    socket_close(sk_flow);
+                    break;
+                }
+            }
+
+#elif QUIC_BENCH_SCENARIO == 3
+            /* ========================================================= */
+            /* 场景三：丢包网络场景 (纯长流)                             */
+            /* ========================================================= */
+            /* [核心修复] 使用标志位阻断 dperf 定时器的循环重入 */
+            static int s_scen3_launched[THREAD_NUM_MAX] = {0};
+            if (s_scen3_launched[ws->id]) {
+                return 0; 
+            }
+            s_scen3_launched[ws->id] = 1;
+            
+            int total_l_apps = QUIC_LITE_TOTAL_LONG_FLOWS; 
+            uint64_t total_long_bytes =  (uint64_t)(1.25 * 1024 * 1024 * 1024); 
+            uint64_t bytes_per_long_flow = total_long_bytes / total_l_apps;   
+            
+            for (int q = 0; q < total_l_apps; q++) {
+                uint64_t cid = s_global_conn_id[ws->id]++;
+                if (q % cores_per_port != my_idx_in_port) continue;
+                
+                struct socket *sk_flow = socket_client_open(&ws->socket_table, work_space_tsc(ws));
+                if (!sk_flow) continue; 
+                
+                uint16_t peer_port = 80 + (cid % cores_per_port);
+                struct quic_lite_conn *c_long = quic_lite_get_conn(ws, cid, next_hop, peer_port, 1);
+                
+                if (c_long) {
+                    c_long->local_port = ntohs(sk_flow->lport); 
+                    if (setup_quic_flow_steering(ws->port_id, my_idx_in_port, c_long->local_port) != 0) {}
+                    
+                    c_long->flow_type = FLOW_TYPE_LONG_BENCH;
+                    c_long->target_bytes = bytes_per_long_flow; 
+                    c_long->app_msg_size = 4096; 
+#if ENABLE_QRDMA_FEATURES
+                    quic_lite_send_initial(c_long, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, dummy_data, 1024);
+#else
+                    quic_lite_send_initial(c_long, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, NULL, 0);
+#endif
+                }
+            }
+#endif
+        }
+        
+        return 0; 
+    }
+
     uint64_t i = 0;
     struct socket *sk = NULL;
     uint64_t num = 0;
@@ -327,158 +495,15 @@ static int udp_client_launch(struct work_space *ws)
     num = work_space_client_launch_num(ws);
     for (i = 0; i < num; i++) {
         sk = socket_client_open(&ws->socket_table, work_space_tsc(ws));
-        if (unlikely(sk == NULL)) {
-            continue;
-        }
-        /* QUIC连接建立 */
-        if (ws->cfg->quic) {
-            uint32_t my_ip = ws->port->local_ip.ip;
-            uint32_t next_hop = quic_lite_get_next_hop(my_ip); 
-            
-            if (next_hop != 0) {
-                int cores_per_port = g_config.cpu_num / g_config.port_num; 
-                if (cores_per_port == 0) cores_per_port = 1;
-                int my_idx_in_port = ws->id % cores_per_port;
-                
-                /* [修改] 统一将核心 ID 放到最高 16 位，位移 48 */
-                uint64_t base_conn_id = ((uint64_t)ws->id << 48) | 1;
-                uint64_t global_conn_id = base_conn_id;
-                /* [新增] 声明 my_first_conn_id */
-                uint64_t my_first_conn_id = base_conn_id + my_idx_in_port;
-                uint8_t dummy_data[1024] = {0}; 
-
-#if QUIC_BENCH_SCENARIO == 1
-                /* ========================================================= */
-                /* 场景一：混合应用场景 (23 长流 + 13 短流)                  */
-                /* ========================================================= */
-                if (quic_lite_get_conn(ws, my_first_conn_id, next_hop, ntohs(sk->fport), 0) != NULL) {
-                    continue; 
-                }
-                
-                uint64_t total_long_bytes =  100ULL * 1024 * 1024 * 1024;  
-                uint64_t bytes_per_long_flow = total_long_bytes / QUIC_LITE_TOTAL_LONG_FLOWS;   
-
-                for (int q = 0; q < QUIC_LITE_TOTAL_LONG_FLOWS; q++) {
-                    uint64_t cid = global_conn_id++;
-                    if (q % cores_per_port != my_idx_in_port) continue;
-                    /* [核心修复] 为每一条 QUIC 流独立申请一个 Socket，获取随机源端口 */
-                    struct socket *sk_flow = socket_client_open(&ws->socket_table, work_space_tsc(ws));
-                    if (!sk_flow) sk_flow = sk; // 兜底保护
-
-                    // [修复点] 强制将目的端口均匀分布到 80 ~ 87，完美激活服务端硬件 RSS
-                    uint16_t peer_port = 80 + (cid % 8);
-                    
-                    struct quic_lite_conn *c_long = quic_lite_get_conn(ws, cid, next_hop, peer_port, 1);
-                    if (c_long) {
-                        c_long->local_port = ntohs(sk_flow->lport); 
-                        /* 客户端利用独特的源端口执行硬件流定向 */
-                        if (setup_quic_flow_steering(ws->port_id, my_idx_in_port, c_long->local_port) != 0) {
-                            printf("[Error] Failed to setup rte_flow for Port %d, Queue %d\n", ws->port_id, my_idx_in_port);
-                            
-                        }
-                        c_long->flow_type = FLOW_TYPE_LONG_BENCH;
-                        c_long->target_bytes = bytes_per_long_flow; 
-                        c_long->app_msg_size = 4096;
-#if ENABLE_QRDMA_FEATURES
-                        quic_lite_send_initial(c_long, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, dummy_data, 1024);
-#else
-                        quic_lite_send_initial(c_long, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, NULL, 0);
-#endif
-                    }
-                }
-                for (int q = 0; q < 13; q++) {
-                    uint64_t cid = global_conn_id++;
-                    if (q % cores_per_port != my_idx_in_port) continue;
-                    /* [核心修复] 为每一条 QUIC 流独立申请一个 Socket */
-                    struct socket *sk_flow = socket_client_open(&ws->socket_table, work_space_tsc(ws));
-                    if (!sk_flow) sk_flow = sk;
-                    // [修复点] 强制均匀分布目的端口
-                    uint16_t peer_port = 80 + (cid % 8); 
-                    
-                    struct quic_lite_conn *c_short = quic_lite_get_conn(ws, cid, next_hop, peer_port, 1);
-                    if (c_short) {
-                        c_short->local_port = ntohs(sk_flow->lport); 
-                        if (setup_quic_flow_steering(ws->port_id, my_idx_in_port, c_short->local_port) != 0) {
-                            printf("[Error] Failed to setup rte_flow for Port %d, Queue %d\n", ws->port_id, my_idx_in_port);
-                        }
-                        c_short->flow_type = FLOW_TYPE_SHORT_BENCH;
-                        c_short->app_msg_size = 16; 
-                        c_short->target_bytes = 5 * 16;
-#if ENABLE_QRDMA_FEATURES
-                        quic_lite_send_initial(c_short, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, dummy_data, 1024);
-#else
-                        quic_lite_send_initial(c_short, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, NULL, 0);
-#endif
-                    }
-                }
-
-#elif QUIC_BENCH_SCENARIO == 2
-                /* ========================================================= */
-                /* 场景二：海量短流场景 (纯短流，频繁建连与断开)             */
-                /* ========================================================= */
-                int total_s_apps = 100; 
-                for (int q = 0; q < total_s_apps; q++) {
-                    uint64_t cid = global_conn_id++;
-                    if (q % cores_per_port != my_idx_in_port) continue;
-                    
-                    struct quic_lite_conn *c_short = quic_lite_get_conn(ws, cid, next_hop, ntohs(sk->fport), 0);
-                    if (c_short == NULL) {
-                        c_short = quic_lite_get_conn(ws, cid, next_hop, ntohs(sk->fport), 1);
-                        if (c_short) {
-                            c_short->local_port = ntohs(sk->lport); 
-                            c_short->flow_type = FLOW_TYPE_SHORT_BENCH;
-                            c_short->app_msg_size = 16; 
-                            c_short->target_bytes = 5 * 16; 
-                            c_short->handshake_start_tsc = work_space_tsc(ws);
-#if ENABLE_QRDMA_FEATURES
-                            quic_lite_send_initial(c_short, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, dummy_data, 1024);
-#else
-                            quic_lite_send_initial(c_short, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, NULL, 0);
-#endif
-                        }
-                    }
-                }
-
-#elif QUIC_BENCH_SCENARIO == 3
-                /* ========================================================= */
-                /* 场景三：丢包网络场景 (Lossy-network, 纯长流测带宽高压)    */
-                /* ========================================================= */
-                if (quic_lite_get_conn(ws, my_first_conn_id, next_hop, ntohs(sk->fport), 0) != NULL) {
-                    continue; 
-                }
-                
-                int total_l_apps = 23; /* 同样部署 23 条长流以打满网络带宽 */
-                uint64_t total_long_bytes =  8ULL * 1024 * 1024 * 1024;  /* 8GB 总测试量，可根据论文调整为 TB 级 */
-                uint64_t bytes_per_long_flow = total_long_bytes / total_l_apps;   
-                
-                for (int q = 0; q < total_l_apps; q++) {
-                    uint64_t cid = global_conn_id++;
-                    if (q % cores_per_port != my_idx_in_port) continue;
-                    struct quic_lite_conn *c_long = quic_lite_get_conn(ws, cid, next_hop, ntohs(sk->fport), 1);
-                    if (c_long) {
-                        c_long->local_port = ntohs(sk->lport); 
-                        c_long->flow_type = FLOW_TYPE_LONG_BENCH;
-                        c_long->target_bytes = bytes_per_long_flow; 
-                        c_long->app_msg_size = 4096; /* 长流消息大小 */
-#if ENABLE_QRDMA_FEATURES
-                        quic_lite_send_initial(c_long, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, dummy_data, 1024);
-#else
-                        quic_lite_send_initial(c_long, QUIC_LITE_PROTOCOL_VERSION, NULL, 0, NULL, 0);
-#endif
-                    }
-                }
-#endif
-            }
-        } else {
-            /* 普通UDP数据发送 */
-            do {
-                udp_send(ws, sk);
-                pipeline--;
-            } while (pipeline > 0);
-        }
+        if (unlikely(sk == NULL)) continue;
+        
+        do {
+            udp_send(ws, sk);
+            pipeline--;
+        } while (pipeline > 0);
+        
         if (sk->keepalive) {
             if (g_config.keepalive_request_interval) {
-                /* for rtt calculationn */
                 socket_start_keepalive_timer(sk, work_space_tsc(ws));
             }
         } else if (ws->flood) {
@@ -501,7 +526,6 @@ static inline int udp_client_socket_timer_process(struct work_space *ws)
     } else {
         socket_timer_run(ws, rt_timer, g_config.retransmit_timeout, udp_retransmit_handler);
     }
-    /* 调用QUIC定时器 */
     if (ws->cfg->quic) {
         quic_lite_timer(ws, work_space_tsc(ws));
     }
@@ -511,7 +535,6 @@ static inline int udp_client_socket_timer_process(struct work_space *ws)
 
 static inline int udp_server_socket_timer_process(__rte_unused struct work_space *ws)
 {
-    /* 调用QUIC定时器，处理服务端的延迟 ACK 和连接清理 */
     if (ws->cfg->quic) {
         quic_lite_timer(ws, work_space_tsc(ws));
     }
@@ -553,20 +576,14 @@ int udp_init(struct work_space *ws)
     if (g_config.protocol != IPPROTO_UDP) {
         return 0;
     }
-    /* ========================================================== */
-    /* [新增] 服务端硬件流定向 (rte_flow) - 完美解决多核哈希不均 */
-    /* ========================================================== */
     if (g_config.server && ws->cfg->quic) {
         int cores_per_port = g_config.cpu_num / g_config.port_num;
         if (cores_per_port == 0) cores_per_port = 1;
         uint16_t rx_queue_id = ws->id % cores_per_port;
         
-        // 对应配置文件中的 listen 80 8
-        // 如果您的 dperf 支持读取变量，可替换为 g_config.listen_port 和 g_config.listen_num
         uint16_t base_port = 80; 
-        uint16_t listen_num = 8;
+        uint16_t listen_num = cores_per_port;
         
-        // 轮询绑定：将 8 个目标监听端口交织、均匀地下发到该网卡的各个 Queue
         for (int p = rx_queue_id; p < listen_num; p += cores_per_port) {
             uint16_t dst_port = base_port + p;
             if (setup_quic_flow_steering(ws->port_id, rx_queue_id, dst_port) == 0) {
@@ -597,7 +614,6 @@ int udp_init(struct work_space *ws)
         }
     }
     
-    //return mbuf_cache_init_udp(&ws->udp, ws, "udp", g_udp_data[ws->id]);
     if (mbuf_cache_init_udp(&ws->udp, ws, "udp", g_udp_data[ws->id]) < 0) {
         return -1;
     }

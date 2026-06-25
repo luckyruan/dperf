@@ -25,7 +25,14 @@
 /* ========================================================== */
 /* [新增] 端口级全局吞吐量统计 (支持多核并发安全) */
 /* ========================================================== */
-static uint32_t g_port_completed_flows[8] = {0};
+uint32_t g_port_completed_flows[8] = {0};
+uint32_t g_port_initiated_flows[8] = {0}; /* 新增：记录已发起的轮数 */
+uint32_t g_port_active_flows[8] = {0};    /* [新增] 初始化活跃流计数器 */
+uint32_t g_port_fast_hs_count[8] = {0};
+uint32_t g_port_normal_hs_count[8] = {0};
+/* 新增这两行 */
+uint64_t g_port_hs_time_us[8] = {0};
+uint32_t g_port_hs_count[8] = {0};
 static uint64_t g_port_start_tsc[8] = {0};
 static uint64_t g_port_end_tsc[8] = {0};
 static uint64_t g_port_total_bytes[8] = {0};
@@ -55,7 +62,7 @@ static struct rte_ring *g_quic_rx_rings[THREAD_NUM_MAX] = {NULL};
 void quic_log_init(struct work_space *ws) {
     if (!g_log_file[ws->id]) {
         char filename[64];
-        sprintf(filename, "qrdma_8GB_w%d.log", ws->id);
+        sprintf(filename, "qrdma_loss_w%d.log", ws->id);
         g_log_file[ws->id] = fopen(filename, "w");
     }
 }
@@ -655,7 +662,13 @@ int quic_lite_input(struct work_space *ws, struct rte_mbuf *m) {
     //         return 0;
     //     }
     // }
-    struct quic_lite_conn *c = quic_lite_get_conn(ws, hdr.conn_id, quic_mbuf_ip_src(m), quic_udp_src_port(m), 1);
+    /* [核心修复] 修改为以下严谨逻辑：禁止客户端盲目创建连接 */
+    int create = 0;
+    if (g_config.server && QUIC_IS_INITIAL(hdr.flags)) {
+        create = 1; /* 只有服务端才允许在收到包时开辟新连接 */
+    }
+    
+    struct quic_lite_conn *c = quic_lite_get_conn(ws, hdr.conn_id, quic_mbuf_ip_src(m), quic_udp_src_port(m), create);
     if (!c) { rte_pktmbuf_free(m); return 0; }
     // 在其后紧接着加上这 3 行代码，以动态绑定正确的 RSS 端口：
     struct udphdr *udp = mbuf_udp_hdr(m);
@@ -701,7 +714,64 @@ int quic_lite_input(struct work_space *ws, struct rte_mbuf *m) {
         quic_lite_handle_ack_sack(c, hdr.u.ack.ack_largest, sack_blocks, sack_count);
     }
     
+    /* ==================================================================== */
+    /* [核心修复] 统一接收窗口管理 (彻底消灭握手死锁)                       */
+    /* 所有带序列号的包都必须被确认，否则接收方 rcv_base 不推进，导致发送方阻塞 */
+    /* ==================================================================== */
+    int has_seq = QUIC_IS_INITIAL(hdr.flags) || QUIC_IS_HANDSHAKE(hdr.flags) || 
+                  QUIC_IS_DATA(hdr.flags) || QUIC_IS_CLOSE(hdr.flags);
+
+    if (has_seq) {
+        uint64_t pkt_num = hdr.pkt_num;
+        
+        if (pkt_num >= c->rcv_base + QUIC_LITE_RECV_WINDOW_SIZE) {
+            rte_pktmbuf_free(m);
+            return 0;
+        }
+
+        if (!quic_lite_packet_received(c, pkt_num)) {
+            quic_lite_mark_packet_received(c, pkt_num);
+            while (quic_lite_packet_received(c, c->rcv_base)) c->rcv_base++;
+
+            if (c->rcv_base > c->bitmap_base) {
+                quic_lite_shift_recv_bitmap(c, c->rcv_base);
+            }
+            if (pkt_num > c->sack_pending[0][1]) {
+                c->sack_pending[0][1] = pkt_num;
+            }
+            
+            c->ack_needed = 1;
+            c->ack_packet_cnt++;
+            if (c->ack_packet_cnt == 1) {
+                c->ack_delay_deadline = work_space_tsc(ws) + TO_TSC_MS(QUIC_LITE_ACK_DELAY_MS);
+            }
+            
+            int is_out_of_order = (pkt_num > c->rcv_base);
+            if ( c->flow_type == FLOW_TYPE_SHORT_BENCH ||
+                c->ack_packet_cnt >= QUIC_LITE_ACK_FREQUENCY || 
+               (is_out_of_order && c->ack_packet_cnt >= 4)) {
+                quic_lite_perform_ack_send(c);
+            }
+        } else {
+            /* 收到重复包，强制触发一次 ACK 以帮助发送端推进窗口 */
+            c->ack_needed = 1;
+            quic_lite_perform_ack_send(c);
+            rte_pktmbuf_free(m);
+            return 0; 
+        }
+    }
+
+    /* ==================================================================== */
+    /* 业务状态机推进                                                       */
+    /* ==================================================================== */
     if (QUIC_IS_INITIAL(hdr.flags)) {
+#if QUIC_BENCH_SCENARIO == 2
+        /* [核心修复] 强制服务端感知短流，激活极速 ACK 响应，防止 AHT 被延迟拉高 */
+        if (g_config.server) {
+            c->flow_type = FLOW_TYPE_SHORT_BENCH;
+            c->app_msg_size = QUIC_SCENE2_MSG_SIZE;
+        }
+#endif
         if (c->state <= QUIC_STATE_HANDSHAKE) { 
             quic_lite_send_handshake(c, 0, 1024*1024, 100);
             if (c->state < QUIC_STATE_HANDSHAKE) c->state = QUIC_STATE_HANDSHAKE;
@@ -713,15 +783,18 @@ int quic_lite_input(struct work_space *ws, struct rte_mbuf *m) {
             c->state = QUIC_STATE_ESTABLISHED;
             g_net_stats.quic_conn_open++;
 #if QUIC_BENCH_SCENARIO == 2
-            /* [场景二] 记录建连成功耗时 */
+            /* 记录 AHT */
             uint32_t hs_time = (work_space_tsc(ws) - c->handshake_start_tsc) * 1000000ULL / rte_get_tsc_hz();
             __sync_fetch_and_add(&g_total_handshake_time_us, hs_time);
             __sync_fetch_and_add(&g_total_handshakes, 1);
+
+            int cores_per_port = g_config.cpu_num / g_config.port_num;
+            if (cores_per_port == 0) cores_per_port = 1;
+            int port_id = ws->id / cores_per_port;
+            __sync_fetch_and_add(&g_port_hs_time_us[port_id], hs_time);
+            __sync_fetch_and_add(&g_port_hs_count[port_id], 1);
 #endif
         }
-        /* [新增] 强制对握手包发送 ACK */
-        c->ack_needed = 1;
-        quic_lite_perform_ack_send(c);
     }
 
     if (QUIC_IS_DATA(hdr.flags)) {
@@ -729,50 +802,11 @@ int quic_lite_input(struct work_space *ws, struct rte_mbuf *m) {
             c->state = QUIC_STATE_ESTABLISHED;
             g_net_stats.quic_conn_open++;
         }
-        uint64_t pkt_num = hdr.pkt_num;
-        /* [新增] 丢弃严格接收窗口之外的包，防止 bitmap 损坏 */
-        if (pkt_num >= c->rcv_base + QUIC_LITE_RECV_WINDOW_SIZE) {
-            rte_pktmbuf_free(m);
-            return 0;
-        }
-        if (!quic_lite_packet_received(c, pkt_num)) {
-            /* 纯净接收器：直接跳过数据处理，推进窗口即可 */
-            quic_lite_mark_packet_received(c, pkt_num);
-            while (quic_lite_packet_received(c, c->rcv_base)) c->rcv_base++;
-
-            /* [修复 Bug 3]：强制对齐 bitmap_base 与 rcv_base，防止后面的 SACK 计算出现 offset 数组越界！ */
-            if (c->rcv_base > c->bitmap_base) {
-                quic_lite_shift_recv_bitmap(c, c->rcv_base);
-            }
-
-            
-            /* === [核心修复 2]：更新最大接收包序号供 SACK 使用 === */
-            if (pkt_num > c->sack_pending[0][1]) {
-                c->sack_pending[0][1] = pkt_num;
-            }
-            
-            c->ack_needed = 1;
-            c->ack_packet_cnt++;
-            if (c->ack_packet_cnt == 1) {
-                c->ack_delay_deadline = work_space_tsc(ws) + TO_TSC_MS(QUIC_LITE_ACK_DELAY_MS);
-            }
-            
-            /* === [核心修复 3]：乱序即刻触发 SACK，拯救发送端 === */
-            int is_out_of_order = (pkt_num > c->rcv_base);
-            if ( c->flow_type == FLOW_TYPE_SHORT_BENCH ||
-                c->ack_packet_cnt >= QUIC_LITE_ACK_FREQUENCY || 
-               (is_out_of_order && c->ack_packet_cnt >= 4)) {
-                quic_lite_perform_ack_send(c);
-            }
-        } else {
-            /* 对重复包回复 ACK，避免死锁 */
-            c->ack_needed = 1;
-            quic_lite_perform_ack_send(c);
-        }
         net_stats_udp_rx();
-    } 
-    else if (QUIC_IS_CLOSE(hdr.flags)) {
-        quic_lite_close_conn(c);
+    }
+
+    if (QUIC_IS_CLOSE(hdr.flags)) {
+        c->state = QUIC_STATE_CLOSED;
     }
 
     rte_pktmbuf_free(m);
@@ -806,17 +840,7 @@ void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
         g_last_aht_print_tsc[ws->id] = now_tsc; 
 #endif
     }
-#if QUIC_BENCH_SCENARIO == 2
-    /* [场景二] 统一打印全局 AHT 和握手完成数量 */
-    if (now_tsc - g_last_aht_print_tsc[ws->id] > rte_get_tsc_hz() * 2) {
-        uint32_t total_hs = g_total_handshakes;
-        if (total_hs > 0 && ws->id == 0) { /* 仅由 0 号 worker 负责打印 */
-            double avg_aht_ms = (double)g_total_handshake_time_us / total_hs / 1000.0;
-            LOGQ(ws->id, "=== [Massive Short Flow Stats] AHT = %.3f ms | Total Finished Handshakes = %u ===", avg_aht_ms, total_hs);
-        }
-        g_last_aht_print_tsc[ws->id] = now_tsc;
-    }
-#endif
+
     if (now_tsc - last_table_print_tsc[ws->id] > rte_get_tsc_hz() * 3) {
         uint64_t elapsed_s = (now_tsc - init_tsc[ws->id]) / rte_get_tsc_hz();
         LOGQ(ws->id, "=== Connection Table at %lu s ===", elapsed_s);
@@ -844,7 +868,101 @@ void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
     while (c) {
         struct quic_lite_conn *next = c->next;
         int should_close = 0;
+/* ======================== 统一生命周期管理 (成功或超时) ======================== */
+        uint64_t timeout_limit = TO_TSC_US(10000000); 
+#if QUIC_BENCH_SCENARIO == 2
+        if (c->flow_type == FLOW_TYPE_SHORT_BENCH) {
+            timeout_limit = TO_TSC_MS(200); 
+        }
+#endif
 
+        int is_closed_or_timeout = (c->state == QUIC_STATE_CLOSED || (now_tsc - c->last_activity_tsc) > timeout_limit);
+
+#if QUIC_BENCH_SCENARIO == 2
+        if (c->flow_type == FLOW_TYPE_SHORT_BENCH) {
+            int is_success = (c->state == QUIC_STATE_ESTABLISHED && c->bytes_acked >= c->target_bytes);
+            int is_hs_timeout = (c->handshake_start_tsc > 0 && now_tsc > c->handshake_start_tsc + TO_TSC_MS(200));
+
+            /* 只要满足 成功、握手超时、活动超时、连接关闭 中任意一项，立即结算 */
+            if (is_success || is_hs_timeout || is_closed_or_timeout) {
+                if (c->state != QUIC_STATE_CLOSED && c->state != QUIC_STATE_CLOSING) {
+                    quic_lite_send_close(c, 0, "Short Flow Finished");
+                }
+                should_close = 1;
+                
+                /* 使用 dperf_sk 作为原子锁，确保一条流只被结算一次 */
+                if (c->dperf_sk) {
+                    int cores_per_port = g_config.cpu_num / g_config.port_num;
+                    if (cores_per_port == 0) cores_per_port = 1;
+                    int port_id = c->ws->id / cores_per_port;
+                    
+                    /* 1. 释放并发名额和底层Socket */
+                    __sync_fetch_and_sub(&g_port_active_flows[port_id], 1);
+                    socket_close((struct socket *)c->dperf_sk);
+                    c->dperf_sk = NULL;
+
+                    /* 2. 累加完成数量 (无论成功还是超时，必须推进，核心防死锁) */
+                    uint64_t current_total = __sync_add_and_fetch(&g_port_total_bytes[port_id], c->bytes_acked);
+                    uint32_t completed = __sync_add_and_fetch(&g_port_completed_flows[port_id], 1);
+
+                    /* [修改] 打印每轮统计 */
+                    if (completed % QUIC_SCENE2_CONCURRENCY == 0) {
+                        /* 核心修复：按当前 Worker 线程 ID 隔离快照，防止多核互相踩踏数据 */
+                        static uint64_t last_hs_time[THREAD_NUM_MAX] = {0};
+                        static uint32_t last_hs_count[THREAD_NUM_MAX] = {0};
+
+                        uint64_t current_hs_time = g_port_hs_time_us[port_id];
+                        uint32_t current_hs_count = g_port_hs_count[port_id];
+
+                        uint64_t round_hs_time = current_hs_time - last_hs_time[ws->id];
+                        uint32_t round_hs_count = current_hs_count - last_hs_count[ws->id];
+
+                        double round_aht_ms = 0;
+                        if (round_hs_count > 0 && current_hs_time >= last_hs_time[ws->id]) {
+                            round_aht_ms = (double)round_hs_time / round_hs_count / 1000.0;
+                        }
+
+                        uint32_t round_num = completed / QUIC_SCENE2_CONCURRENCY;
+                        LOGQ(c->ws->id, "--- [PORT %d] Round %u Completed ---", port_id, round_num);
+                        LOGQ(c->ws->id, "Normal Handshakes: %u", g_port_normal_hs_count[port_id]);
+                        LOGQ(c->ws->id, "Fast Handshakes (0-RTT): %u", g_port_fast_hs_count[port_id]);
+                        LOGQ(c->ws->id, "Round AHT (ms): %.4f", round_aht_ms);
+
+                        /* 更新当前 Worker 的专属快照 */
+                        last_hs_time[ws->id] = current_hs_time;
+                        last_hs_count[ws->id] = current_hs_count;
+                    }
+
+                    /* 4. 打印最终大盘统计 */
+                    uint32_t target_total_flows = QUIC_SCENE2_TOTAL_ROUNDS * QUIC_SCENE2_CONCURRENCY;
+                    if (completed == target_total_flows && !g_port_stats_printed[port_id]) {
+                        g_port_stats_printed[port_id] = 1;
+                        g_port_end_tsc[port_id] = now_tsc;
+                        
+                        double total_time_s = (g_port_end_tsc[port_id] - g_port_start_tsc[port_id]) / (double)rte_get_tsc_hz();
+                        double avg_aht_ms = (g_total_handshakes > 0) ? ((double)g_total_handshake_time_us / g_total_handshakes / 1000.0) : 0;
+                        double goodput_MBps = (current_total / 1024.0 / 1024.0) / total_time_s;
+                        double msgrate_mpps = (completed / 1000000.0) / total_time_s;
+                        
+                        LOGQ(c->ws->id, "============================================================");
+                        LOGQ(c->ws->id, "[PORT %d RESULT] size (B): %d | 轮数: %d", port_id, QUIC_SCENE2_MSG_SIZE, QUIC_SCENE2_TOTAL_ROUNDS);
+                        LOGQ(c->ws->id, "AHT (ms)     : %.4f", avg_aht_ms);
+                        LOGQ(c->ws->id, "Goodput(MB/s): %.6f", goodput_MBps);
+                        LOGQ(c->ws->id, "MsgRate(Mpps): %.6f", msgrate_mpps);
+                        LOGQ(c->ws->id, "============================================================");
+                    }
+                }
+                goto process_close;
+            }
+        }
+#endif
+
+        if (is_closed_or_timeout) {
+            should_close = 1;
+            goto process_close;
+        }
+
+        /* ======================== 替换结束 ======================== */
         if (now_tsc - c->last_increase_tsc > TO_TSC_US(DCQCN_TIMER_PERIOD_US)) {
             quic_dcqcn_increase_rate(c);
             c->last_increase_tsc = now_tsc;
@@ -919,30 +1037,19 @@ void quic_lite_timer(struct work_space *ws, uint64_t now_tsc) {
                     }
                 }
 #elif QUIC_BENCH_SCENARIO == 2
-                /* [场景二] 频繁断连与重连：发送完毕立刻关闭 */
-                if (c->bytes_acked >= c->target_bytes) {
-                    quic_lite_send_close(c, 0, "Short Flow Finished");
-                    should_close = 1;
-                    
-                    int cores_per_port = g_config.cpu_num / g_config.port_num;
-                    int port_id = c->ws->id / cores_per_port;
-                    __sync_fetch_and_add(&g_port_completed_flows[port_id], 1);
-                    
-                    goto process_close;
-                }
-
-                if (c->bytes_sent < c->target_bytes) {
+                /* 仅保留核心发流机制，结算已统一提取到顶层 */
+                if (c->state == QUIC_STATE_ESTABLISHED && c->bytes_sent < c->target_bytes) {
                     int inflight = c->unacked_tail - c->unacked_head;
                     if (inflight == 0) { 
-                        uint8_t dummy_buf[16] = {0}; 
-                        if (quic_lite_send_data(c, dummy_buf, 16, 0) == 0) {
-                            c->bytes_sent += 16;
+                        uint8_t dummy_buf[QUIC_SCENE2_MSG_SIZE] = {0};  
+                        if (quic_lite_send_data(c, dummy_buf, QUIC_SCENE2_MSG_SIZE, 0) == 0) {
+                            c->bytes_sent += QUIC_SCENE2_MSG_SIZE;
                         }
                     }
                 }
 #endif
             } else if (c->flow_type == FLOW_TYPE_LONG_BENCH) {
-                int burst = 16; /* 打散微突发 */
+                int burst = 32; /* 打散微突发 */
                 uint8_t dummy_buf[1024] = {0}; 
                 while (burst-- > 0) {
                     if (c->target_bytes > 0 && c->bytes_sent >= c->target_bytes) break;

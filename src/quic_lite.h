@@ -16,9 +16,23 @@
  * 2: 海量短流场景 (100并发短流，测握手)
  * 3: 丢包网络场景 (纯长流，需配合Linux TC设置丢包率) 
  * ========================================================= */
-#define QUIC_BENCH_SCENARIO 1
+#define QUIC_BENCH_SCENARIO 3
 /* [新增] 统一定义长流的并发数量，彻底替换硬编码的 23 */
 #define QUIC_LITE_TOTAL_LONG_FLOWS 23
+
+/* [新增] 场景二（海量短流场景）的表格对应测试参数 */
+#define QUIC_SCENE2_MSG_SIZE 16          /* 对应表格中的 size (B): 16, 32, 64, 128, 512, 1024, 2048 */
+#define QUIC_SCENE2_TOTAL_ROUNDS 130  /* 对应表格中的 轮数: 130 或 130000 */
+#define QUIC_SCENE2_CONCURRENCY 100      /* [新增] 严格控制并发流数量 (对应论文 Ten 10-QP S_Apps) */
+
+/* [新增] 跨文件共享统计变量（供 udp.c 控制发流数量使用） */
+extern uint32_t g_port_completed_flows[8];
+extern uint32_t g_port_initiated_flows[8];
+extern uint32_t g_port_active_flows[8];  /* [新增] 记录当前存活的活跃并发流数量 */
+
+extern uint32_t g_port_fast_hs_count[8];
+extern uint32_t g_port_normal_hs_count[8];
+
 /* QUIC-LITE 标志位定义 */
 #define QUIC_LITE_FLAG_DATA       0x01
 #define QUIC_LITE_FLAG_ACK        0x02
@@ -63,9 +77,9 @@
 
 /* 性能调优参数 */
 #define QUIC_LITE_SACK_MAX 8
-#define QUIC_LITE_MAX_UNACKED (32) 
-#define QUIC_LITE_WINDOW_SIZE (32)
-#define QUIC_LITE_RECV_WINDOW_SIZE (32)
+#define QUIC_LITE_MAX_UNACKED (256) 
+#define QUIC_LITE_WINDOW_SIZE (256)
+#define QUIC_LITE_RECV_WINDOW_SIZE (256)
 
 #define QUIC_LITE_DEFAULT_RTO_MS 10000
 #define QUIC_LITE_MAX_RETRANS 10
@@ -138,7 +152,8 @@ struct quic_lite_conn {
     uint16_t peer_port;
     uint32_t local_ip;
     uint16_t local_port;
-    
+    /* [新增] 保存底层的 dperf socket 槽位 */
+    void *dperf_sk;
     int state;
     uint32_t version;
     uint8_t token[QUIC_LITE_MAX_TOKEN_LEN];
@@ -159,7 +174,10 @@ struct quic_lite_conn {
     uint64_t rto_cycles;
     uint64_t last_activity_tsc;
     uint64_t last_send_tsc;
-    
+
+    /* [新增这行] 用于记录握手开始时间，供场景二计算 AHT */
+    uint64_t handshake_start_tsc;
+
     /* 数据包管理 (Ring Buffer) */
     struct quic_lite_packet *unacked;
     uint32_t unacked_capacity; 
@@ -188,6 +206,8 @@ struct quic_lite_conn {
     uint64_t ack_delay_deadline;
     uint8_t cnp_needed;
 
+    uint8_t  is_fast_handshake;  /* 标识是否为0-RTT快速握手 */
+    
     /* ========================================================= */
     /* [复现实验统计字段] 替代原 AI 字段，记录吞吐量和延迟 */
     /* ========================================================= */
